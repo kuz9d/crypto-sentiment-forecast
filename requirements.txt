@@ -6,3 +6,5 @@ scipy
 statsmodels>=0.14
 requests
 jupyter
+scikit-learn
+joblib
