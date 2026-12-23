@@ -1,0 +1,20 @@
+# секреты
+.env
+.env.*
+!.env.example
+
+# локальное окружение и кэш
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.db
+
+# то, что образу не нужно
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+.dockerignore

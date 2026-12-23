@@ -60,6 +60,170 @@
 
 ---
 
+## ML-сервис (чекпойнт 4)
+
+Сервис на FastAPI лежит в папке `service`. Он принимает последнюю неделю часовых свечей BTCUSDT (168 штук, спот и бессрочный фьючерс Binance) и возвращает прогноз размаха следующей часовой свечи, то есть `ln(high/low)` в процентах. Каждый прогноз сохраняется в PostgreSQL.
+
+Внутри та же модель, что победила в `ML-3-checkpoint.ipynb`. Это Lasso на логарифме размаха, MAE на тесте 0.217.
+
+### Запуск
+
+Нужен только Docker.
+
+```bash
+cd service
+cp .env.example .env        # поменяйте в нем пароли и JWT_SECRET
+docker compose up --build
+```
+
+Поднимутся два контейнера, приложение и база. При старте приложение само применяет миграции и создает пользователя из `ADMIN_USERNAME` и `ADMIN_PASSWORD`.
+
+Документация откроется по адресу http://localhost:8000/docs
+
+### Данные и веса
+
+Веса уже лежат в репозитории, в файле `service/weights/range_model.joblib`. Скачивать ничего не нужно.
+
+Модель можно обучить заново. Для этого нужен датасет `data/btc_1h_dataset.csv.gz`, он тоже лежит в репозитории.
+
+```bash
+cd service
+pip install -r requirements.txt
+python train.py
+```
+
+Скрипт печатает качество на тесте и перезаписывает файл с весами.
+
+### Маршруты
+
+| Маршрут | Что делает | Токен |
+|---|---|---|
+| `GET /info` | описание сервиса и модели | не нужен |
+| `GET /health` | проверка сервиса и базы | не нужен |
+| `POST /auth/token` | выдает JWT по логину и паролю | не нужен |
+| `GET /auth/me` | показывает, кто вошел по токену | нужен |
+| `POST /forward` | прогноз размаха следующего часа | не нужен |
+| `GET /history` | история прогнозов с `limit`, `offset` и фильтрами `model_version`, `date_from`, `date_to` | не нужен |
+| `GET /history/{id}` | один прогноз | не нужен |
+| `DELETE /history/{id}` | удаляет один прогноз | нужен |
+| `DELETE /history` | очищает всю историю | нужен |
+
+### Примеры запросов
+
+Прогноз. В файле `examples/request.json` лежит неделя свечей с 20 по 26 октября 2026 года.
+
+```bash
+cd service
+curl -X POST http://localhost:8000/forward \
+  -H "Content-Type: application/json" \
+  -d @examples/request.json
+```
+
+Ожидаемый ответ. Номер и время создания будут свои, последний знак прогноза на другой машине может отличаться.
+
+```json
+{
+  "id": 1,
+  "target_time": "2026-10-27T00:00:00",
+  "predicted_range_pct": 0.49570377813642075,
+  "last_close": 80150.56,
+  "model_version": "lasso-range-v1",
+  "created_at": "2026-12-22T15:45:14.962404"
+}
+```
+
+Токен. Логин и пароль берутся из файла `.env`.
+
+```bash
+curl -X POST http://localhost:8000/auth/token \
+  -d "username=admin&password=change_me"
+```
+
+```json
+{"access_token": "eyJhbGciOiJIUzI1NiIs...", "token_type": "bearer", "expires_in": 3600}
+```
+
+Удаление записи. Без токена сервис отвечает 401 и ничего не меняет.
+
+```bash
+curl -X DELETE http://localhost:8000/history/1
+# {"detail":"Not authenticated"}
+
+curl -X DELETE http://localhost:8000/history/1 -H "Authorization: Bearer <токен>"
+# {"deleted":1}
+```
+
+История по страницам.
+
+```bash
+curl "http://localhost:8000/history?limit=2&offset=0"
+```
+
+### Миграции и начальные данные
+
+Схему базы создает Alembic. В контейнере это происходит само при старте, порядок записан в `service/start.sh`. Вручную то же самое делается двумя командами.
+
+```bash
+cd service
+docker compose run --rm app alembic upgrade head   # таблицы на пустой базе
+docker compose run --rm app python -m app.seed     # начальный пользователь
+```
+
+### Тесты
+
+```bash
+cd service
+pip install -r requirements-dev.txt
+pytest
+```
+
+Тестам не нужны ни Docker, ни PostgreSQL. Они работают на отдельной базе SQLite в памяти и на своих данных из папки `tests/data`.
+
+### Как устроен код
+
+```
+service/
+  app/
+    main.py        сборка приложения
+    config.py      настройки из переменных окружения
+    routers/       маршруты
+    schemas.py     схемы Pydantic для запросов и ответов
+    features.py    расчет признаков из свечей
+    predictor.py   загрузка модели и прогноз
+    security.py    пароли и JWT
+    deps.py        зависимости для Depends
+    crud.py        запросы к базе
+    models.py      таблицы SQLAlchemy
+    database.py    подключение к базе и сессия
+    seed.py        начальный пользователь
+  alembic/         миграции
+  tests/           тесты
+  train.py         обучение модели
+```
+
+Как эти части связаны, удобно показать на запросе `POST /forward`.
+
+1. Запрос приходит в `routers/forecast.py`. FastAPI проверяет тело по схеме `ForwardRequest` из `schemas.py`. Если свечей меньше 168, цена отрицательная или между свечами есть пропуск, клиент сразу получает 422.
+2. Через `Depends` маршрут получает сессию базы (`get_db` из `database.py`) и загруженную модель (`get_predictor` из `predictor.py`). Короткие имена для этих зависимостей заведены в `deps.py`.
+3. `predictor.py` превращает свечи в таблицу, `features.py` считает по ней 16 признаков, модель дает прогноз. Тот же `features.py` использует `train.py`, поэтому при обучении и в сервисе признаки считаются одним кодом.
+4. `crud.py` записывает прогноз в таблицу `predictions`, которая описана в `models.py`.
+5. Маршрут возвращает ответ по схеме `ForwardResponse`.
+
+У защищенных маршрутов есть еще одна зависимость, `get_current_user` из `deps.py`. Она берет токен из заголовка `Authorization`, проверяет подпись и срок действия через `security.py` и находит пользователя в базе. Если что-то не так, ответ 401.
+
+### Что сделано сверх обязательной части
+
+| Пункт | Где смотреть |
+|---|---|
+| Архитектура и зависимости | раздел выше, `app/deps.py` |
+| Миграции и конфигурация | `alembic/`, `.env.example` |
+| Гигиена Docker | `.dockerignore`, строка `USER appuser` в `Dockerfile` |
+| Автоматические тесты | `tests/test_api.py` |
+| Фильтрация и пагинация | `GET /history`, функция `list_predictions` в `app/crud.py` |
+| Защищенная операция с данными | `DELETE /history` и `DELETE /history/{id}` |
+
+---
+
 <div align="center">
 
 **НИУ ВШЭ · Магистратура "Искусственный Интеллект" · 2026/27**
